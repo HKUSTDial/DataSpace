@@ -343,7 +343,11 @@ def parse_decimal(text: str, spec: ColumnSpec) -> Decimal | None:
     if not value.is_finite():
         raise CellNormalizationError(f"Non-finite number: {text!r}")
     if has_percent_sign and spec.numeric_unit == "fraction":
-        value /= Decimal(100)
+        # Shift the decimal point exactly; only the configured comparison
+        # should round, not the caller's ambient Decimal context.
+        sign, digits, exponent = value.as_tuple()
+        assert isinstance(exponent, int)  # Finite Decimal values have integer exponents.
+        value = Decimal((sign, digits, exponent - 2))
     return value
 
 

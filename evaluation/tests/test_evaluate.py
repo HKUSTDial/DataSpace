@@ -5,6 +5,7 @@ import importlib.util
 import sys
 import tempfile
 import unittest
+from decimal import localcontext
 from pathlib import Path
 
 
@@ -233,6 +234,44 @@ class EvaluatorTestCase(unittest.TestCase):
             prediction=[["rate"], ["15.0"]],
             columns=(number_column(0, allow_percent_sign=True),),
         )
+        self.assertTrue(result.passed)
+
+    def test_fraction_conversion_preserves_configured_precision(self) -> None:
+        columns = (
+            number_column(
+                0, digits=30, allow_percent_sign=True, numeric_unit="fraction"
+            ),
+        )
+        gold = [["rate"], ["0.123456789012345678901234567891"]]
+        equivalent = self.evaluate(
+            gold=gold,
+            prediction=[["rate"], ["12.3456789012345678901234567891%"]],
+            columns=columns,
+        )
+        different = self.evaluate(
+            gold=gold,
+            prediction=[["rate"], ["12.3456789012345678901234567892%"]],
+            columns=columns,
+        )
+        self.assertTrue(equivalent.passed)
+        self.assertEqual(different.error_code, "relation_mismatch")
+
+    def test_fraction_conversion_ignores_ambient_decimal_precision(self) -> None:
+        with localcontext() as context:
+            context.prec = 4
+            result = self.evaluate(
+                gold=[["rate"], ["-0.1234567"]],
+                prediction=[["rate"], ["-12.34567%"]],
+                columns=(
+                    number_column(
+                        0,
+                        mode="decimal_places",
+                        digits=7,
+                        allow_percent_sign=True,
+                        numeric_unit="fraction",
+                    ),
+                ),
+            )
         self.assertTrue(result.passed)
 
     def test_fraction_column_converts_percent_sign(self) -> None:
