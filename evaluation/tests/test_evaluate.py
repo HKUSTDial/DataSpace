@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 EVALUATOR_PATH = Path(__file__).resolve().parents[1] / "evaluate.py"
@@ -107,6 +108,73 @@ class EvaluatorTestCase(unittest.TestCase):
                 {"gold_index": 0, "prediction_index": 1},
                 {"gold_index": 1, "prediction_index": 0},
             ],
+        )
+
+    def test_disjoint_columns_only_materialize_the_matching_rows(self) -> None:
+        # With eight distinct columns the reverse mapping comes last in
+        # permutation order. Count row builds rather than timing the test.
+        fields = [str(i) for i in range(8)]
+        with patch.object(
+            evaluator, "rows_for_permutation", wraps=evaluator.rows_for_permutation
+        ) as build_rows:
+            result = self.evaluate(
+                gold=[fields, fields],
+                prediction=[fields, fields[::-1]],
+                columns=tuple(text_column(i) for i in range(8)),
+            )
+        self.assertTrue(result.passed)
+        self.assertLessEqual(build_rows.call_count, 2)
+
+    def test_equal_marginals_can_require_a_later_mapping(self) -> None:
+        # The two columns each contain a, b, c. Only swapping them
+        # preserves the directed cycle of whole rows.
+        result = self.evaluate(
+            gold=[["x", "y"], ["a", "b"], ["b", "c"], ["c", "a"]],
+            prediction=[["x", "y"], ["c", "b"], ["b", "a"], ["a", "c"]],
+            columns=(text_column(0), text_column(1)),
+        )
+        self.assertTrue(result.passed)
+        self.assertEqual(
+            [pair["prediction_index"] for pair in result.column_mapping],
+            [1, 0],
+        )
+
+    def test_same_type_with_distinct_rounding_rules(self) -> None:
+        result = self.evaluate(
+            gold=[["x", "y"], ["1.23", "1.2"]],
+            prediction=[["x", "y"], ["1.231", "1.24"]],
+            columns=(
+                number_column(0, mode="decimal_places", digits=2),
+                number_column(1, mode="decimal_places", digits=1),
+            ),
+        )
+        self.assertTrue(result.passed)
+
+    def test_type_mapping_may_need_to_reassign_a_text_column(self) -> None:
+        result = self.evaluate(
+            gold=[["x", "y"], ["a", "1"]],
+            prediction=[["x", "y"], ["2", "b"]],
+            columns=(text_column(0), number_column(1)),
+        )
+        self.assertEqual(result.error_code, "relation_mismatch")
+
+    def test_two_numeric_columns_cannot_share_one_candidate(self) -> None:
+        result = self.evaluate(
+            gold=[["x", "y"], ["1", "2"]],
+            prediction=[["x", "y"], ["1", "not numeric"]],
+            columns=(number_column(0), number_column(1)),
+        )
+        self.assertEqual(result.error_code, "type_normalization_failed")
+
+    def test_ambiguous_columns_keep_the_first_valid_mapping(self) -> None:
+        result = self.evaluate(
+            gold=[["x", "y", "z"], ["a", "b", "a"]],
+            prediction=[["x", "y", "z"], ["a", "a", "b"]],
+            columns=tuple(text_column(i) for i in range(3)),
+        )
+        self.assertEqual(
+            [pair["prediction_index"] for pair in result.column_mapping],
+            [0, 2, 1],
         )
 
     def test_cross_column_row_association_is_preserved(self) -> None:

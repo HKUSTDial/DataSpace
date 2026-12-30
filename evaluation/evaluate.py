@@ -6,13 +6,13 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
-import itertools
 import json
 import re
 import sys
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from pathlib import Path
@@ -482,7 +482,14 @@ def precompute_prediction_columns(
     config: TaskConfig,
 ) -> list[list[tuple[CanonicalCell, ...] | None]]:
     matrix: list[list[tuple[CanonicalCell, ...] | None]] = []
+    # Position and header name do not affect how a prediction is parsed.
+    # Share the read-only candidates for repeated normalization rules.
+    by_rule: dict[ColumnSpec, list[tuple[CanonicalCell, ...] | None]] = {}
     for spec in config.columns:
+        rule = replace(spec, gold_index=0, gold_name="")
+        if rule in by_rule:
+            matrix.append(by_rule[rule])
+            continue
         normalized_for_spec: list[tuple[CanonicalCell, ...] | None] = []
         for prediction_index in range(len(table.headers)):
             try:
@@ -493,8 +500,68 @@ def precompute_prediction_columns(
             except CellNormalizationError:
                 column = None
             normalized_for_spec.append(column)
+        by_rule[rule] = normalized_for_spec
         matrix.append(normalized_for_spec)
     return matrix
+
+
+def has_column_mapping(candidates: list[list[int]]) -> bool:
+    """Check for a perfect matching without enumerating permutations."""
+    owner: dict[int, int] = {}
+
+    def assign(gold: int, seen: set[int]) -> bool:
+        for prediction in candidates[gold]:
+            if prediction in seen:
+                continue
+            seen.add(prediction)
+            # Displace an earlier assignment only if it can be relocated.
+            if prediction not in owner or assign(owner[prediction], seen):
+                owner[prediction] = gold
+                return True
+        return False
+
+    return all(assign(i, set()) for i in range(len(candidates)))
+
+
+def column_mappings(candidates: list[list[int]]) -> Iterator[tuple[int, ...]]:
+    """Visit one-to-one assignments in the original permutation order."""
+    chosen: list[int] = []
+
+    def visit() -> Iterator[tuple[int, ...]]:
+        if len(chosen) == len(candidates):
+            yield tuple(chosen)
+            return
+        for index in candidates[len(chosen)]:
+            if index not in chosen:
+                chosen.append(index)
+                yield from visit()
+                chosen.pop()
+
+    if has_column_mapping(candidates):
+        yield from visit()
+
+
+def matching_columns(
+    matrix: list[list[tuple[CanonicalCell, ...] | None]],
+    gold_rows: tuple[CanonicalRow, ...],
+    *,
+    order_sensitive: bool,
+) -> list[list[int]]:
+    # Matching columns are necessary but not sufficient: equal multisets can
+    # still associate the wrong cells within a row. Keep the full table check.
+    candidates: list[list[int]] = []
+    for index, columns in enumerate(matrix):
+        gold = tuple(row[index] for row in gold_rows)
+        if order_sensitive:
+            valid = [i for i, column in enumerate(columns) if column == gold]
+        else:
+            counts = Counter(gold)
+            valid = [
+                i for i, column in enumerate(columns)
+                if column is not None and Counter(column) == counts
+            ]
+        candidates.append(valid)
+    return candidates
 
 
 def rows_for_permutation(
@@ -614,8 +681,10 @@ def evaluate_task(
         )
 
     matrix = precompute_prediction_columns(prediction_table, config)
-    valid_permutation_count = 0
-    for permutation in itertools.permutations(range(len(config.columns))):
+    candidates = matching_columns(
+        matrix, gold_rows, order_sensitive=config.order_sensitive
+    )
+    for permutation in column_mappings(candidates):
         prediction_rows = rows_for_permutation(
             matrix,
             permutation,
@@ -623,7 +692,6 @@ def evaluate_task(
         )
         if prediction_rows is None:
             continue
-        valid_permutation_count += 1
         if relations_equal(
             gold_rows,
             prediction_rows,
@@ -650,7 +718,13 @@ def evaluate_task(
                 error=None,
             )
 
-    if valid_permutation_count == 0:
+    # Preserve the diagnostic even when value-based pruning removed every
+    # mapping. Here we only need to know whether the types admit a bijection.
+    typed = [
+        [i for i, column in enumerate(columns) if column is not None]
+        for columns in matrix
+    ]
+    if not has_column_mapping(typed):
         error_code = "type_normalization_failed"
         error = "No one-to-one column mapping is compatible with the configured types"
     else:
